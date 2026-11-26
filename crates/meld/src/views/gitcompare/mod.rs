@@ -1929,11 +1929,11 @@ impl GitCompare {
                 {
                     if pr.posting {
                         // The post may be half done; say so
-                        self.jobs.cancel_all();
-                        self.explaining.clear();
-                        self.cards.busy.clear();
                         pr.posting = false;
                         pr.confirm = None;
+                        // Explaining stops too
+                        self.jobs.cancel_all();
+                        self.stop_explaining();
                         self.busy = None;
                         self.show_banner(
                             BannerKind::Warning,

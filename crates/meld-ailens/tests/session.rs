@@ -545,6 +545,225 @@ fn explaining_a_left_out_block_twice_at_once_asks_once() {
 }
 
 #[test]
+fn a_card_explained_by_explain_all_meanwhile_is_not_explained_again() {
+    let history = history();
+    let fake = Arc::new(FakeClaude::default());
+    let session = base_main(&history, Some(config_with(Some(fake.clone()))));
+    let entry = entry_for(&session, "app.py");
+    // The cards as shown before Explain-all ran
+    let view = session.file_view(&entry.change, &never()).unwrap();
+    let agent = view
+        .cards
+        .iter()
+        .find(|c| c.sha.as_deref() == Some(&history.sha("agent")))
+        .unwrap();
+    assert_eq!(agent.explain, Some(ExplainAction::Commit));
+    session.explain_all(&never(), None).unwrap();
+    let note = history.git(&["notes", "--ref=ai-lens", "show", &history.sha("agent")]);
+    let asked = fake.requests.lock().unwrap().len();
+
+    session.explain_card(&view, &agent.key, &never()).unwrap();
+    assert_eq!(fake.requests.lock().unwrap().len(), asked);
+    let after = history.git(&["notes", "--ref=ai-lens", "show", &history.sha("agent")]);
+    assert_eq!(after, note);
+}
+
+#[test]
+fn explain_all_sends_left_out_blocks_in_parts_the_prompt_shows_whole() {
+    // 300 lines, every third changed: 100 change blocks, far over the
+    // prompt's cap for one file
+    let line = |n: usize, word: &str| format!("{word} {n} {}", "x".repeat(90));
+    let before: Vec<String> = (0..300).map(|n| line(n, "line")).collect();
+    let mut after = before.clone();
+    for n in (0..300).step_by(3) {
+        after[n] = line(n, "LINE");
+    }
+    let mut history = FixtureRepo::new();
+    history.commit(
+        "Adds the lines",
+        files![("app.py", before.join("\n") + "\n")],
+        Some("base"),
+    );
+    history.commit(
+        "Shouts every third line\n\nWhy: Easier to see.",
+        files![("app.py", after.join("\n") + "\n")],
+        Some("loud"),
+    );
+    // As if only the first block had fit in the commit's prompt
+    let note = "Change-Model: old\nChange-Unit: block\n\n\
+        Change: -1,1 +1,1 app.py\nRisk: 2\nWhat: Shouts\nWhy: Easier to see.\n";
+    history.note("loud", note, "ai-lens");
+    let fake = Arc::new(FakeClaude::default());
+    let session = base_main(&history, Some(config_with(Some(fake.clone()))));
+
+    session.explain_all(&never(), None).unwrap();
+    let requests = fake.requests.lock().unwrap().clone();
+    assert!(requests.len() > 1, "{} requests", requests.len());
+    for request in &requests {
+        assert!(!request.prompt.contains("left out]"), "{}", request.prompt);
+    }
+    let entry = entry_for(&session, "app.py");
+    let view = session.file_view(&entry.change, &never()).unwrap();
+    assert_eq!(view.cards.len(), 100);
+    assert!(view.cards.iter().all(|c| c.explain.is_none()));
+}
+
+#[test]
+fn explain_all_leaves_what_a_merge_brought_in_to_its_commits() {
+    let block_note = |path: &str| {
+        format!(
+            "Change-Model: old\nChange-Unit: block\n\n\
+             Change: -1,1 +1,1 {path}\nRisk: 2\nWhat: Changes it\nWhy: Needed.\n"
+        )
+    };
+    let mut history = FixtureRepo::new();
+    history.commit(
+        "Adds the app",
+        files![("app.py", "app\n"), ("lib.py", "lib\n")],
+        Some("base"),
+    );
+    history.branch("feature", "base");
+    history.commit(
+        "Changes lib\n\nWhy: Needed.",
+        files![("lib.py", "LIB\n")],
+        Some("lib"),
+    );
+    history.note("lib", &block_note("lib.py"), "ai-lens");
+    history.git(&["checkout", "--quiet", "main"]);
+    history.commit(
+        "Changes app\n\nWhy: Needed.",
+        files![("app.py", "APP\n")],
+        Some("app"),
+    );
+    history.note("app", &block_note("app.py"), "ai-lens");
+    history.merge(
+        "feature",
+        "Merges feature\n\nWhy: Brings in lib.",
+        Some("merge"),
+        None,
+    );
+    // Explained, with nothing of its own to explain
+    history.note(
+        "merge",
+        "Change-Model: old\nChange-Unit: block\n",
+        "ai-lens",
+    );
+    let fake = Arc::new(FakeClaude::default());
+    let session = base_main(&history, Some(config_with(Some(fake.clone()))));
+
+    assert_eq!(session.explain_all(&never(), None).unwrap(), 0);
+    assert_eq!(fake.requests.lock().unwrap().len(), 0);
+}
+
+#[test]
+fn two_tabs_explaining_a_left_out_block_at_once_ask_once() {
+    let note = "Change-Model: old\nChange-Unit: block\n\n\
+        Change: -5,1 +5,1 app.py\nRisk: 2\nWhat: Spells five\nWhy: Easier to read.\n";
+    let history = joined_history(note);
+    let fake = Arc::new(FakeClaude::default());
+    // Each tab opens the repository for itself
+    let tab = || base_main(&history, Some(config_with(Some(fake.clone()))));
+    let (first, second) = (tab(), tab());
+    let entry = entry_for(&second, "app.py");
+    let view = second.file_view(&entry.change, &never()).unwrap();
+    let key = view.cards[1].key.clone();
+    std::thread::scope(|scope| {
+        scope.spawn(|| first.explain_all(&never(), None).unwrap());
+        scope.spawn(|| second.explain_card(&view, &key, &never()).unwrap());
+    });
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
+    let note = history.git(&["notes", "--ref=ai-lens", "show", &history.sha("joined")]);
+    assert!(note.contains("What: Spells five") && note.contains("What: Change 1 what"));
+}
+
+#[test]
+fn explain_all_between_unrelated_histories_explains_the_credited_commits() {
+    let mut history = FixtureRepo::new();
+    history.commit("Adds the app", files![("app.py", "one\n")], Some("adds"));
+    history.commit("Says two", files![("app.py", "two\n")], Some("two"));
+    history.commit("Says three", files![("app.py", "three\n")], Some("three"));
+    history.git(&["checkout", "--quiet", "--orphan", "other"]);
+    history.git(&["rm", "-r", "--quiet", "--force", "."]);
+    history.commit("Starts over", files![("app.py", "zero\n")], Some("other"));
+    history.git(&["checkout", "--quiet", "main"]);
+    let fake = Arc::new(FakeClaude::default());
+    let session = open_session(
+        &history,
+        Revision::commit("other"),
+        Revision::commit("main"),
+        Some(config_with(Some(fake.clone()))),
+    );
+
+    assert_eq!(session.explain_all(&never(), None).unwrap(), 1);
+    // Only the commit that the target's line is credited to, not all of
+    // its history
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].prompt.contains("Says three"),
+        "{}",
+        requests[0].prompt
+    );
+}
+
+#[test]
+fn a_note_found_complete_is_looked_at_again_when_ailensignore_changes() {
+    let mut history = FixtureRepo::new();
+    history.commit(
+        "Adds the code",
+        files![("app.py", "app\n"), ("vendor.py", "vendor\n")],
+        Some("base"),
+    );
+    history.commit(
+        "Changes both\n\nWhy: Needed.",
+        files![("app.py", "APP\n"), ("vendor.py", "VENDOR\n")],
+        Some("both"),
+    );
+    let note = "Change-Model: old\nChange-Unit: block\n\n\
+        Change: -1,1 +1,1 app.py\nRisk: 2\nWhat: App\nWhy: Needed.\n";
+    history.note("both", note, "ai-lens");
+    std::fs::write(history.path.join(".ailensignore"), "vendor.py\n").unwrap();
+    let fake = Arc::new(FakeClaude::default());
+    let session = base_main(&history, Some(config_with(Some(fake.clone()))));
+    assert_eq!(session.explain_all(&never(), None).unwrap(), 0);
+    assert_eq!(fake.requests.lock().unwrap().len(), 0);
+
+    std::fs::remove_file(history.path.join(".ailensignore")).unwrap();
+    assert_eq!(session.explain_all(&never(), None).unwrap(), 1);
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(
+        requests[0].prompt.contains("+VENDOR"),
+        "{}",
+        requests[0].prompt
+    );
+}
+
+#[test]
+fn explain_all_names_only_the_files_it_explains() {
+    let history = history();
+    let session = open_session(
+        &history,
+        Revision::commit(history.sha("base")),
+        Revision::working_tree(None),
+        None,
+    );
+    let texts = Mutex::new(Vec::<String>::new());
+    let progress = |text: &str, _: f32| texts.lock().unwrap().push(text.to_string());
+    session.explain_all(&never(), Some(&progress)).unwrap();
+    // No uncommitted changes: the files are looked at, not explained
+    let texts = texts.into_inner().unwrap();
+    assert!(
+        texts.iter().any(|t| t.starts_with("Explaining commit")),
+        "{texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.starts_with("Explaining app.py")),
+        "{texts:?}"
+    );
+}
+
+#[test]
 fn a_note_of_change_blocks_is_not_explained_again() {
     // Two cards on one explanation, but the note says it is one change block
     let note = JOINED_NOTE
