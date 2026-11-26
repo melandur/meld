@@ -8,7 +8,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock, Weak};
 
 use crate::attribution::ComparisonAttributor;
 use crate::cards::{Card, CardKind, CardStep, ExplainAction};
@@ -22,7 +22,7 @@ use crate::git::{GitOptions, GitRepository, LogQuery, realpath};
 use crate::ignore::{IgnoreRules, create_ignore_rules, is_ignored};
 use crate::infer::{
     InferOptions, compose_inferred_note, infer_commit_changes, infer_explanation,
-    infer_uncommitted_explanation,
+    infer_uncommitted_explanation, split_to_fit,
 };
 use crate::models::{
     ChangeExplanation, ChangeGroup, ChangeGuide, ChangeStep, CommitHunk, Comparison,
@@ -184,13 +184,25 @@ pub struct RepositoryInfo {
     pub uncommitted: UncommittedExplanations,
     /// HEAD of each worktree (None: this one), as the pickers last saw it
     worktree_heads: Mutex<HashMap<Option<PathBuf>, String>>,
-    /// One lock per commit whose note is being explained: its note is
-    /// read, added to and written by one explanation at a time
-    note_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// The repository's shared git folder, where the notes of all its
+    /// worktrees are: what [`NOTE_LOCKS`] knows it by
+    notes_home: OnceLock<PathBuf>,
     /// Notes found to explain every change block of their commit, by
-    /// commit: looked at again once the note changes
-    complete_notes: Mutex<HashMap<String, Option<String>>>,
+    /// commit, with the `.ailensignore` they were found under: looked at
+    /// again once either changes
+    complete_notes: Mutex<HashMap<String, CompleteNote>>,
 }
+
+/// A note found complete, and the `.ailensignore` it was found under
+type CompleteNote = (Option<String>, Option<String>);
+
+/// The note locks, by the repository's git folder and commit
+type NoteLocks = HashMap<(PathBuf, String), Weak<Mutex<()>>>;
+
+/// One lock per repository and commit whose note is being explained, for
+/// every tab: a note is read, added to and written by one explanation at a
+/// time. A lock goes once nobody holds it.
+static NOTE_LOCKS: LazyLock<Mutex<NoteLocks>> = LazyLock::new(Mutex::default);
 
 impl RepositoryInfo {
     pub fn new(repo: GitRepository) -> Self {
@@ -199,7 +211,7 @@ impl RepositoryInfo {
             repo,
             uncommitted: UncommittedExplanations::default(),
             worktree_heads: Mutex::new(HashMap::new()),
-            note_locks: Mutex::new(HashMap::new()),
+            notes_home: OnceLock::new(),
             complete_notes: Mutex::new(HashMap::new()),
         }
     }
@@ -207,10 +219,29 @@ impl RepositoryInfo {
     /// The lock to hold while the note of `sha` is read, explained and
     /// written
     fn note_lock(&self, sha: &str) -> Arc<Mutex<()>> {
-        lock(&self.note_locks)
-            .entry(sha.to_string())
-            .or_default()
-            .clone()
+        let home = self.notes_home.get_or_init(|| {
+            let found = self.repo.run(
+                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                &CancelToken::new(),
+            );
+            match found {
+                Ok(result) if result.returncode == 0 => {
+                    let path = String::from_utf8_lossy(&result.stdout).trim().to_string();
+                    let path = PathBuf::from(path);
+                    path.canonicalize().unwrap_or(path)
+                }
+                _ => self.root.clone(),
+            }
+        });
+        let mut locks = lock(&NOTE_LOCKS);
+        locks.retain(|_, held| held.strong_count() > 0);
+        let key = (home.clone(), sha.to_string());
+        if let Some(held) = locks.get(&key).and_then(Weak::upgrade) {
+            return held;
+        }
+        let new = Arc::new(Mutex::new(()));
+        locks.insert(key, Arc::downgrade(&new));
+        new
     }
 
     /// The repository of the worktree that holds `path` (a file or folder)
@@ -810,20 +841,14 @@ impl CompareSession {
             Some(note) => find_change_explanations(&group.origins, &note.changes),
             None => Vec::new(),
         };
-        let changes_explained = note.as_ref().is_some_and(ParsedNote::changes_explained);
-        let explain = if !infer {
-            None
-        } else if explanation.why.is_none() {
-            Some(ExplainAction::Commit)
-        } else if !changes_explained
-            || note.as_ref().is_some_and(|note| {
-                note.changes_outdated() || shares_a_joined_change(note, &changes, groups, index)
-            })
-        {
-            Some(ExplainAction::Changes)
-        } else if changes.is_empty() && !group.origins.is_empty() {
-            // Its hunks were left out when the commit was explained
-            Some(ExplainAction::Block)
+        let explain = if infer {
+            card_action(
+                explanation.why.is_some(),
+                note.as_ref(),
+                &changes,
+                groups,
+                index,
+            )
         } else {
             None
         };
@@ -900,7 +925,25 @@ impl CompareSession {
                     .collect();
                 self.explain_blocks(sha, files, cancel).map(|_| ())
             }
-            (CardKind::Commit, Some(sha)) => self.explain_commit(sha, cancel),
+            (CardKind::Commit, Some(sha)) => {
+                let index = view.cards.iter().position(|c| c.key == key).unwrap_or(0);
+                let groups = view
+                    .attribution
+                    .as_ref()
+                    .map(|attribution| &attribution.groups[..])
+                    .filter(|groups| index < groups.len())
+                    .ok_or_else(|| Error::msg("That change isn’t in this file any more."))?;
+                // Explain-all or another card may have explained it since
+                // the card was made
+                let still_offered = |commit: &GitCommit| {
+                    matches!(
+                        self.card_action_now(commit, groups, index),
+                        Some(ExplainAction::Commit | ExplainAction::Changes)
+                    )
+                };
+                self.explain_commit_once(sha, &still_offered, cancel)
+                    .map(|_| ())
+            }
             (CardKind::Staged, _) => self
                 .explain_uncommitted(view, UncommittedLayer::Staged, cancel)
                 .map(|_| ()),
@@ -913,19 +956,24 @@ impl CompareSession {
 
     /// Have Claude Code explain a commit and its changes; saved as a note
     pub fn explain_commit(&self, sha: &str, cancel: &CancelToken) -> Result<()> {
-        self.explain_commit_once(sha, cancel).map(|_| ())
+        self.explain_commit_once(sha, &|_| true, cancel).map(|_| ())
     }
 
-    /// [`Self::explain_commit`], unless another explanation of the commit
-    /// finished while this one waited for it and left nothing to explain;
-    /// returns whether it asked Claude Code
-    fn explain_commit_once(&self, sha: &str, cancel: &CancelToken) -> Result<bool> {
+    /// [`Self::explain_commit`] if the commit, as it is once no other
+    /// explanation of it is being written, is `still_to_explain`: the
+    /// caller decided on an older note (a card's, or Explain-all's before a
+    /// card's Explain finished). Returns whether it asked Claude Code.
+    fn explain_commit_once(
+        &self,
+        sha: &str,
+        still_to_explain: &dyn Fn(&GitCommit) -> bool,
+        cancel: &CancelToken,
+    ) -> Result<bool> {
         self.require_infer()?;
-        let seen = self.get_commit(sha, cancel)?.note;
         let note_lock = self.info.note_lock(sha);
         let _writing = lock(&note_lock);
         let commit = self.refresh_commit(sha, cancel)?;
-        if commit.note != seen && !self.commit_needs_explaining(&commit) {
+        if !still_to_explain(&commit) {
             return Ok(false);
         }
         let files: Vec<_> = self
@@ -1055,6 +1103,29 @@ impl CompareSession {
         Ok(kept)
     }
 
+    /// What the card of `groups[index]` offers to explain with its commit
+    /// as `commit` is now
+    fn card_action_now(
+        &self,
+        commit: &GitCommit,
+        groups: &[ChangeGroup],
+        index: usize,
+    ) -> Option<ExplainAction> {
+        let explanation = explain_commit(commit, &self.config.message_format);
+        let note = Self::note(commit);
+        let changes = match &note {
+            Some(note) => find_change_explanations(&groups[index].origins, &note.changes),
+            None => Vec::new(),
+        };
+        card_action(
+            explanation.why.is_some(),
+            note.as_ref(),
+            &changes,
+            groups,
+            index,
+        )
+    }
+
     fn commit_needs_explaining(&self, commit: &GitCommit) -> bool {
         let explanation = explain_commit(commit, &self.config.message_format);
         let note = Self::note(commit);
@@ -1094,36 +1165,89 @@ impl CompareSession {
                 Ok(())
             }
         };
-        progress("Finding what isn’t explained yet…", 0.0);
-        let commits = self.range_commits(cancel)?;
+        const FINDING: &str = "Finding what isn’t explained yet…";
+        progress(FINDING, 0.0);
         let c = &self.comparison;
-        let entries = if c.uncommitted() || c.base.uncommitted() {
-            self.files(cancel)?
+        let uncommitted = c.uncommitted() || c.base.uncommitted();
+        // Without a commit in common the range is all of the target's
+        // history: only the commits the changed lines are credited to
+        let unrelated = c.relation == ComparisonRelation::Unrelated;
+        let entries = if uncommitted || unrelated {
+            match self.files(cancel) {
+                Ok(entries) => entries,
+                Err(err) => {
+                    settle("Changed files".into(), Err(err))?;
+                    Vec::new()
+                }
+            }
         } else {
             Vec::new()
         };
-        let rules = create_ignore_rules(self.info.ignore_rules().as_deref());
+        // Files attributed already, by index (None: it failed, and was
+        // counted)
+        let mut attributions: HashMap<usize, Option<FileAttribution>> = HashMap::new();
+        let shas: Vec<String> = if unrelated {
+            let mut seen = HashSet::new();
+            let mut shas = Vec::new();
+            for (index, entry) in entries.iter().enumerate() {
+                cancel.check()?;
+                match self.attributor.attribute(&entry.change, cancel) {
+                    Ok(attribution) => {
+                        for sha in attribution.groups.iter().filter_map(|g| g.sha.as_ref()) {
+                            if seen.insert(sha.clone()) {
+                                shas.push(sha.clone());
+                            }
+                        }
+                        if uncommitted {
+                            attributions.insert(index, Some(attribution));
+                        }
+                    }
+                    Err(err) => {
+                        settle(entry.change.path.clone(), Err(err))?;
+                        attributions.insert(index, None);
+                    }
+                }
+            }
+            shas
+        } else {
+            match self.range_commits(cancel) {
+                Ok(commits) => commits.into_iter().map(|commit| commit.sha).collect(),
+                Err(err) => {
+                    settle("Commits".into(), Err(err))?;
+                    Vec::new()
+                }
+            }
+        };
+        let ignore_text = self.info.ignore_rules();
+        let rules = create_ignore_rules(ignore_text.as_deref());
+        let files = if uncommitted { entries.len() } else { 0 };
         // Each commit and each file is a step
-        let steps = (commits.len() + entries.len()).max(1) as f32;
-        for (index, commit) in commits.iter().enumerate() {
+        let steps = (shas.len() + files).max(1) as f32;
+        for (index, full_sha) in shas.iter().enumerate() {
             cancel.check()?;
-            let sha = short_sha(&commit.sha);
+            let sha = short_sha(full_sha);
             let share = index as f32 / steps;
             // As cached now: a card's Explain may have changed it
-            let commit = self.get_commit(&commit.sha, cancel)?;
+            let commit = match self.get_commit(full_sha, cancel) {
+                Ok(commit) => commit,
+                Err(err) => {
+                    settle(sha.to_string(), Err(err))?;
+                    continue;
+                }
+            };
             if self.commit_needs_explaining(&commit) {
                 progress(
-                    &format!(
-                        "Explaining commit {sha} ({} of {})…",
-                        index + 1,
-                        commits.len()
-                    ),
+                    &format!("Explaining commit {sha} ({} of {})…", index + 1, shas.len()),
                     share,
                 );
                 settle(
                     sha.to_string(),
-                    self.explain_commit_once(&commit.sha, cancel)
-                        .map(usize::from),
+                    self.explain_commit_once(
+                        &commit.sha,
+                        &|commit| self.commit_needs_explaining(commit),
+                        cancel,
+                    )
+                    .map(usize::from),
                 )?;
             }
             let starting = |path: Option<&str>| {
@@ -1131,38 +1255,37 @@ impl CompareSession {
                     Some(path) => format!(
                         "Explaining the rest of commit {sha} in {path} ({} of {})…",
                         index + 1,
-                        commits.len()
+                        shas.len()
                     ),
                     None => format!(
                         "Explaining commit {sha} again, block by block ({} of {})…",
                         index + 1,
-                        commits.len()
+                        shas.len()
                     ),
                 };
                 progress(&text, share);
             };
-            for (what, result) in self.complete_note(&commit.sha, &rules, cancel, &starting) {
+            let ignore = (&rules, ignore_text.as_deref());
+            for (what, result) in self.complete_note(&commit.sha, ignore, cancel, &starting) {
                 settle(format!("{sha} {what}").trim_end().to_string(), result)?;
             }
         }
 
-        for (index, entry) in entries.iter().enumerate() {
+        for (index, entry) in entries.iter().enumerate().take(files) {
             cancel.check()?;
             let path = &entry.change.path;
-            progress(
-                &format!(
-                    "Explaining {path} ({} of {} files)…",
-                    index + 1,
-                    entries.len()
-                ),
-                (commits.len() + index) as f32 / steps,
-            );
-            let attribution = match self.attributor.attribute(&entry.change, cancel) {
-                Ok(attribution) => attribution,
-                Err(err) => {
-                    settle(path.clone(), Err(err))?;
-                    continue;
-                }
+            let share = (shas.len() + index) as f32 / steps;
+            progress(FINDING, share);
+            let attribution = match attributions.remove(&index) {
+                Some(Some(attribution)) => attribution,
+                Some(None) => continue,
+                None => match self.attributor.attribute(&entry.change, cancel) {
+                    Ok(attribution) => attribution,
+                    Err(err) => {
+                        settle(path.clone(), Err(err))?;
+                        continue;
+                    }
+                },
             };
             for layer in UncommittedLayer::ALL {
                 let diffs = attribution
@@ -1175,6 +1298,10 @@ impl CompareSession {
                 {
                     continue;
                 }
+                progress(
+                    &format!("Explaining {path} ({} of {} files)…", index + 1, files),
+                    share,
+                );
                 settle(
                     path.clone(),
                     self.explain_layer(&attribution, layer, cancel)
@@ -1196,19 +1323,22 @@ impl CompareSession {
     /// Explain what the note of the commit `sha` leaves out: the whole
     /// commit again when the note gives several change blocks one
     /// explanation (it predates explaining them apart), then the change
-    /// blocks it doesn't explain, one request per file (they are sent
-    /// uncapped). `starting` is told each file first, or None for the whole
-    /// commit. Returns each request's outcome, by file (empty for the whole
-    /// commit).
+    /// blocks it doesn't explain, by file, in as many requests as the
+    /// prompt's cap needs to show them whole. `starting` is told each file
+    /// first, or None for the whole commit. Merges have nothing left out:
+    /// their own commits explain what they brought in. `ignore` is the
+    /// rules of `.ailensignore` and its text. Returns each request's
+    /// outcome, by file (empty for the whole commit).
     ///
     /// A commit without a note explaining its changes has nothing left out
     /// (all of it is to explain). A note found complete, or after what it
-    /// left out was asked for, is remembered, so that it isn't diffed
+    /// left out was asked for, is remembered with the `.ailensignore` it
+    /// was found under, so that it isn't diffed
     /// against its commit again until it changes.
     fn complete_note(
         &self,
         sha: &str,
-        rules: &IgnoreRules,
+        ignore: (&IgnoreRules, Option<&str>),
         cancel: &CancelToken,
         starting: &dyn Fn(Option<&str>),
     ) -> Vec<(String, Result<usize>)> {
@@ -1222,12 +1352,19 @@ impl CompareSession {
             Ok(commit) => commit,
             Err(err) => return vec![(String::new(), Err(err))],
         };
+        // A merge's diff from its first parent holds the changes it brought
+        // in, which their own commits explain (and blame credits to them)
+        if commit.parents.len() > 1 {
+            return outcomes;
+        }
         let Some(mut note) = Self::note(&commit) else {
             return outcomes;
         };
         if !note.changes_explained()
             || note.changes_outdated()
-            || lock(&self.info.complete_notes).get(sha) == Some(&commit.note)
+            || lock(&self.info.complete_notes)
+                .get(sha)
+                .is_some_and(|(note, rules)| *note == commit.note && rules.as_deref() == ignore.1)
         {
             return outcomes;
         }
@@ -1236,14 +1373,23 @@ impl CompareSession {
                 .into_iter()
                 .filter(|(change, diff)| {
                     !diff.binary
-                        && !is_ignored(rules, &change.path, change.original_path.as_deref())
+                        && !is_ignored(ignore.0, &change.path, change.original_path.as_deref())
                 })
                 .collect(),
             Err(err) => return vec![(String::new(), Err(err))],
         };
-        if !note.changes_by_block && joins_blocks(&diffs, &note.changes) {
+        let joins =
+            |note: &ParsedNote| !note.changes_by_block && joins_blocks(&diffs, &note.changes);
+        if joins(&note) {
             starting(None);
-            let result = self.explain_commit_once(sha, cancel).map(usize::from);
+            // Unless a card's Explain has explained it again meanwhile
+            let still_to_explain = |commit: &GitCommit| {
+                self.commit_needs_explaining(commit)
+                    || Self::note(commit).is_some_and(|n| joins(&n))
+            };
+            let result = self
+                .explain_commit_once(sha, &still_to_explain, cancel)
+                .map(usize::from);
             let failed = result.is_err();
             outcomes.push((String::new(), result));
             if failed {
@@ -1274,21 +1420,24 @@ impl CompareSession {
                 continue;
             }
             starting(Some(&change.path));
-            let path = change.path.clone();
-            let result = self
-                .explain_blocks(sha, vec![(change, diff)], cancel)
-                .or_else(skip_unexplainable);
-            let stop = stops(&result);
-            outcomes.push((path, result));
-            if stop {
-                return outcomes;
+            // In parts that the prompt shows whole
+            for part in split_to_fit(&change, diff) {
+                let result = self
+                    .explain_blocks(sha, vec![(change.clone(), part)], cancel)
+                    .or_else(skip_unexplainable);
+                let stop = stops(&result);
+                outcomes.push((change.path.clone(), result));
+                if stop {
+                    return outcomes;
+                }
             }
         }
         // What Claude Code chose not to explain isn't asked for again
         if outcomes.iter().all(|(_, result)| result.is_ok())
             && let Ok(commit) = self.get_commit(sha, cancel)
         {
-            lock(&self.info.complete_notes).insert(sha.to_string(), commit.note);
+            lock(&self.info.complete_notes)
+                .insert(sha.to_string(), (commit.note, ignore.1.map(str::to_string)));
         }
         outcomes
     }
@@ -1300,6 +1449,33 @@ fn skip_unexplainable(err: Error) -> Result<usize> {
     match err {
         Error::IgnoredFile(_) | Error::NothingToExplain(_) => Ok(0),
         err => Err(err),
+    }
+}
+
+/// What a commit card offers to explain (explaining being on): its commit
+/// has a Why or not and `note`, of whose explanations `changes` are for the
+/// lines of the card (`groups[index]`)
+fn card_action(
+    has_why: bool,
+    note: Option<&ParsedNote>,
+    changes: &[&ChangeExplanation],
+    groups: &[ChangeGroup],
+    index: usize,
+) -> Option<ExplainAction> {
+    let changes_explained = note.is_some_and(ParsedNote::changes_explained);
+    if !has_why {
+        Some(ExplainAction::Commit)
+    } else if !changes_explained
+        || note.is_some_and(|note| {
+            note.changes_outdated() || shares_a_joined_change(note, changes, groups, index)
+        })
+    {
+        Some(ExplainAction::Changes)
+    } else if changes.is_empty() && !groups[index].origins.is_empty() {
+        // Its hunks were left out when the commit was explained
+        Some(ExplainAction::Block)
+    } else {
+        None
     }
 }
 
@@ -1631,6 +1807,25 @@ pub fn build_file_tree(entries: &[FileEntry]) -> Vec<FileRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn note_locks_are_shared_by_tabs_and_go_once_unheld() {
+        // Not a repository: the locks go by the folder itself
+        let root = std::env::temp_dir().join(format!("meld-note-locks-{}", std::process::id()));
+        let tab = || RepositoryInfo::new(GitRepository::new(&root, &GitOptions::default()));
+        let (a, b) = (tab(), tab());
+        let held = a.note_lock("abc");
+        assert!(Arc::ptr_eq(&held, &b.note_lock("abc")));
+        assert!(!Arc::ptr_eq(&held, &b.note_lock("def")));
+        drop(held);
+        let _other = a.note_lock("other");
+        let mine: Vec<String> = lock(&NOTE_LOCKS)
+            .keys()
+            .filter(|(home, _)| *home == root)
+            .map(|(_, sha)| sha.clone())
+            .collect();
+        assert_eq!(mine, ["other"]);
+    }
 
     #[test]
     fn a_card_takes_the_highest_risk_of_its_changes() {

@@ -361,6 +361,41 @@ pub fn infer_commit_changes(
     })
 }
 
+/// `diff`'s change blocks in parts that [`infer_commit_changes`] shows
+/// whole: each part's patch stays within [`MAX_PATCH_CHARS_PER_FILE`],
+/// unless one block alone is longer
+pub fn split_to_fit(change: &GitFileChange, mut diff: GitFileDiff) -> Vec<GitFileDiff> {
+    let fits = |part: &GitFileDiff| {
+        let text = render_file(part, Some(change), &mut (1..));
+        !over_cap(
+            untagged_length(&text),
+            text.chars().count(),
+            MAX_PATCH_CHARS_PER_FILE,
+        )
+    };
+    if fits(&diff) {
+        return vec![diff];
+    }
+    let blocks: Vec<GitDiffHunk> = std::mem::take(&mut diff.hunks)
+        .iter()
+        .flat_map(GitDiffHunk::blocks)
+        .collect();
+    let mut parts = Vec::new();
+    let mut part = diff.clone();
+    for block in blocks {
+        part.hunks.push(block);
+        if part.hunks.len() > 1 && !fits(&part) {
+            let block = part.hunks.pop().expect("just pushed");
+            parts.push(std::mem::replace(&mut part, diff.clone()));
+            part.hunks.push(block);
+        }
+    }
+    if !part.hunks.is_empty() {
+        parts.push(part);
+    }
+    parts
+}
+
 /// Ask Claude Code what each hunk of a file's staged or unstaged diff does
 /// and why, from the diff alone
 ///
