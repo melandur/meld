@@ -253,6 +253,8 @@ struct Pane {
     /// change, auto-merged text).
     extra_modified: bool,
     banner: Option<Banner>,
+    /// The file being loaded is not the one the pane shows.
+    replacing: bool,
     /// Loaded text waiting for the initial comparison.
     pending: Option<TextBuffer>,
     inline: Vec<InlineHighlight>,
@@ -288,6 +290,7 @@ impl Pane {
             modified: false,
             extra_modified: false,
             banner: None,
+            replacing: false,
             pending: None,
             inline: Vec::new(),
             sync_lines: Vec::new(),

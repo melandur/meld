@@ -177,20 +177,29 @@ impl FileDiff {
             }
             let mut cell = column![];
             if let Some(b) = &self.panes[i].banner {
-                let banner = ui::pane_banner(
-                    b.kind,
-                    b.primary.as_str(),
-                    b.secondary.clone(),
-                    b.actions
-                        .iter()
-                        .map(|(label, a)| (label.clone(), Message::Banner(i, *a)))
-                        .collect(),
-                );
+                let actions = b
+                    .actions
+                    .iter()
+                    .map(|(label, a)| (label.clone(), Message::Banner(i, *a)))
+                    .collect();
                 cell = cell.push(if self.embedded {
-                    // A fixed height keeps `pane_geometry` exact for the parent.
-                    container(banner).height(EMBEDDED_BANNER_HEIGHT).clip(true)
+                    // A fixed height keeps `pane_geometry` exact for the
+                    // parent; the compact banner always fits in it.
+                    container(ui::compact_banner(
+                        b.kind,
+                        b.primary.as_str(),
+                        b.secondary.clone(),
+                        actions,
+                    ))
+                    .height(EMBEDDED_BANNER_HEIGHT)
+                    .clip(true)
                 } else {
-                    container(banner)
+                    container(ui::pane_banner(
+                        b.kind,
+                        b.primary.as_str(),
+                        b.secondary.clone(),
+                        actions,
+                    ))
                 });
             }
             cell = cell.push(self.pane_view(i));

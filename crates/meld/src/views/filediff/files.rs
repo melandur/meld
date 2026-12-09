@@ -99,6 +99,9 @@ impl FileDiff {
         let generation = self.load_gen;
         let p = &mut self.panes[pane];
         p.banner = None;
+        // `set_files` of an embedded comparison has already forgotten the
+        // path, so a pane without one is replaced too.
+        p.replacing |= p.file.path.as_ref() != Some(&path);
         if p.file.path.as_ref() != Some(&path) {
             p.file.savefile = if pane == 1 {
                 self.merge_output.clone()
@@ -151,6 +154,7 @@ impl FileDiff {
                 p.file.disk_mtime = mtime;
                 p.file.writable = writable && !p.file.force_read_only;
                 p.file.state = LoadState::Loaded;
+                p.replacing = false;
                 // GtkSourceView's implicit trailing newline.
                 let body = meld_files::text::strip_trailing_newline(&text.text);
                 let tb = TextBuffer::from_text(body);
@@ -197,6 +201,7 @@ impl FileDiff {
                 }
             }
             Err(LoadFailure::LineTooLong(message)) => {
+                self.forget_replaced(pane);
                 let p = &mut self.panes[pane];
                 p.file.state = LoadState::Error;
                 p.banner = Some(Banner {
@@ -211,6 +216,7 @@ impl FileDiff {
                 });
             }
             Err(LoadFailure::Other(message)) => {
+                self.forget_replaced(pane);
                 let p = &mut self.panes[pane];
                 p.file.state = LoadState::Error;
                 p.banner = Some(Banner {
@@ -226,6 +232,22 @@ impl FileDiff {
             return self.start_diff(DiffKind::Initial);
         }
         Task::none()
+    }
+
+    /// After a failed load: empties a pane that still shows the file it
+    /// had before, and drops the comparison made with that file. A failed
+    /// reload of the same file keeps the text, which may be the only copy.
+    fn forget_replaced(&mut self, pane: usize) {
+        let p = &mut self.panes[pane];
+        if !std::mem::take(&mut p.replacing) {
+            return;
+        }
+        p.buffer.set_lines(vec![String::new()]);
+        p.highlighter.reset();
+        p.scroll = iced::Vector::ZERO;
+        p.pending = None;
+        self.cmp = None;
+        self.after_change();
     }
 
     /// Starts a comparison job over the panes' current text.

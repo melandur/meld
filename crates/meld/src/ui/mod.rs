@@ -232,6 +232,39 @@ pub fn banner<'a, M: Clone + 'a>(
     banner_box(kind, r.into())
 }
 
+/// A banner of a fixed, small height: each text on one line, cut off at
+/// the buttons beside it, so that neither can push the other out of view.
+pub fn compact_banner<'a, M: Clone + 'a>(
+    kind: BannerKind,
+    primary: impl text::IntoFragment<'a>,
+    secondary: Option<String>,
+    actions: Vec<(String, M)>,
+) -> Element<'a, M> {
+    use iced::widget::{column, row};
+
+    let one_line = text::Wrapping::None;
+    let mut body = column![text(primary).size(14).font(bold()).wrapping(one_line)].spacing(2);
+    if let Some(s) = secondary {
+        let s = s
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        body = body.push(text(s).size(13).wrapping(one_line));
+    }
+    let mut r = row![container(body).width(Length::Fill).clip(true)]
+        .spacing(8)
+        .align_y(iced::Center);
+    for (label, msg) in actions {
+        r = r.push(
+            button(text(label).size(13).wrapping(one_line))
+                .padding([4, 10])
+                .on_press(msg),
+        );
+    }
+    banner_box(kind, r.into())
+}
+
 /// A banner over a single pane: like [`banner`], with the buttons below
 /// the text so that it stays readable in narrow panes.
 pub fn pane_banner<'a, M: Clone + 'a>(
